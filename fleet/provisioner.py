@@ -4376,6 +4376,27 @@ ROLE_CREDENTIAL_SCOPES: dict[str, dict] = {
 }
 
 
+# PLAT-14232: the Pulse TeamRoster stores a seat under whichever domain it was
+# rostered with. Seats rostered as ``@agents.shizuha.io`` missed the old
+# ``{uname}@shizuha.com``-only lookup, resolved to no teams, and were minted
+# read-scoped Origin tokens even though their Forgejo team grants write.
+_ROSTER_EMAIL_DOMAINS = ('shizuha.com', 'agents.shizuha.io')
+
+
+def _roster_teams_for_username(email_to_teams: dict[str, set[str]], uname: str) -> set[str]:
+    """Teams for a seat, matched on local-part across both roster domains.
+
+    A seat rostered under either domain (or both) resolves to the union of its
+    memberships. An empty username matches nothing.
+    """
+    if not uname:
+        return set()
+    found: set[str] = set()
+    for domain in _ROSTER_EMAIL_DOMAINS:
+        found |= email_to_teams.get(f'{uname}@{domain}', set())
+    return found
+
+
 def _agent_teams_from_roster(agent: FleetAgent, email_to_teams: dict[str, set[str]] | None) -> set[str]:
     """Resolve an agent's team slugs from the Pulse TeamRoster.
 
@@ -4395,7 +4416,7 @@ def _agent_teams_from_roster(agent: FleetAgent, email_to_teams: dict[str, set[st
     uname = (agent.agent_username or '').strip().lower()
     return {
         team_slug_from_key(t)
-        for t in email_to_teams.get(f'{uname}@shizuha.com', set())
+        for t in _roster_teams_for_username(email_to_teams, uname)
     }
 
 
@@ -4715,7 +4736,7 @@ def _forgejo_grant_checked(agent: FleetAgent) -> tuple[set[str], bool]:
     uname = (agent.agent_username or '').strip().lower()
     teams = {
         team_slug_from_key(t)
-        for t in email_to_teams.get(f'{uname}@shizuha.com', set())
+        for t in _roster_teams_for_username(email_to_teams, uname)
     }
     return teams, True
 
