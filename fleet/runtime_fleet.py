@@ -294,7 +294,17 @@ def normalize_runtime_agent(agent: dict[str, Any]) -> dict[str, Any]:
         'token_budget': agent.get('tokenBudget') or agent.get('token_budget') or {},
         'agent_memory': agent.get('agentMemory') or agent.get('agent_memory') or '',
         'work_schedule': agent.get('workSchedule') or agent.get('work_schedule') or {},
-        'warm_pool_size': agent.get('warmPoolSize') or agent.get('warm_pool_size') or 0,
+        # SCLI-693: mcp_config is the Hive SoT for warm_pool_size (serializer
+        # get_warm_pool_size reads it); a daemon-link projection that drops the
+        # key flats every revived row to 0, so the lease planner never sees the
+        # reserved warm seat and the agent can never start (await_reconcile_grant).
+        'warm_pool_size': (
+            agent.get('warmPoolSize')
+            or agent.get('warm_pool_size')
+            or (agent.get('mcpConfig') or {}).get('warm_pool_size')
+            or (agent.get('mcp_config') or {}).get('warm_pool_size')
+            or 0
+        ),
         'tier': agent.get('tier') or 'normal',
         'failover_chain_id': agent.get('failoverChainId') or agent.get('failover_chain_id') or '',
         'platform_url': '',
