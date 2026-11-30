@@ -3302,6 +3302,17 @@ def ensure_agent_image(agent: FleetAgent, *, _preserve_native_intent: bool = Fal
             forgejo_secret_name, _secret = _forgejo_secret(agent, core_v1, ns)
             stage = 'read_deployment'
             deploy = apps_v1.read_namespaced_deployment(agent.deployment_name, ns)
+            # PLAT-12238: an out-of-band workspace-claim deletion used to wedge
+            # wake at stage placement with a raw ``HTTP 404 Not Found`` forever
+            # (nova carried it since 2026-09-01; nami since 2026-09-25 — QA tier
+            # stuck at 1 running). When no Pod is live (replicas == 0) the claim
+            # is re-materializable safely, and this is the convergence pass that
+            # stages templates before wake. Event the heal so the out-of-band
+            # deletion becomes visible; a live Pod with a missing claim falls
+            # through to the typed placement failure instead of mutating under
+            # a running workload.
+            if int(getattr(deploy.spec, 'replicas', 0) or 0) == 0:
+                _heal_missing_workspace_claim(core_v1, agent, ns, deploy)
             cold_materialization = False
             if native_authority is not None:
                 assert_owned_deployment(agent, deploy)
@@ -5375,6 +5386,62 @@ def bound_workspace_claim(core_v1, apps_v1, ns: str, agent: FleetAgent) -> str:
         except Exception:  # noqa: BLE001
             continue
     return agent.workspace_pvc_name
+
+
+def _heal_missing_workspace_claim(core_v1, agent: FleetAgent, ns: str, deploy) -> bool:
+    """Re-create a workspace claim deleted out-of-band (PLAT-12238).
+
+    Caller gates on ``replicas == 0`` — no Pod can be mounting the claim, so
+    re-creation is safe and cannot race a live workload. Idempotent: a healthy
+    bind returns False without any write.
+    """
+    mounted = ''
+    for vol in getattr(deploy.spec.template.spec, 'volumes', None) or []:
+        # Only the ``workspace`` volume is Hive-owned; other claim mounts
+        # (shared/browser/etc.) are never re-materialized here.
+        if getattr(vol, 'name', '') != 'workspace':
+            continue
+        pvc = getattr(vol, 'persistent_volume_claim', None)
+        mounted = str(getattr(pvc, 'claim_name', '') or '').strip()
+        break
+    if not mounted:
+        return False  # emptyDir/no-PVC workspace — nothing to heal
+    if mounted != agent.workspace_pvc_name:
+        # _create_workspace_pvc materializes the Hive identity claim; healing a
+        # foreign/shared claim name would create the wrong object. Leave it to
+        # the typed placement failure ('Workspace claim differs ...').
+        return False
+    claim = mounted
+    try:
+        core_v1.read_namespaced_persistent_volume_claim(
+            claim, ns, _request_timeout=(3, 5),
+        )
+        return False  # healthy bind, nothing to heal
+    except ApiException as e:
+        if e.status != 404:
+            raise
+    _create_workspace_pvc(core_v1, ns, agent)
+    # Best-effort eventing (mirrors the sandbox-teardown guard in
+    # deprovision_agent): ensure_agent_image also runs from DB-forbidden
+    # SimpleTestCase staging contexts — convergence must not fail on the
+    # event write, and the heal itself is already persisted via k8s.
+    try:
+        _log_event(
+            agent,
+            'workspace_pvc_healed',
+            f'Workspace claim {claim} was missing in {ns}; re-materialized '
+            '(out-of-band deletion healed, PLAT-12238)',
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            'heal_workspace_claim %s: event write failed (non-fatal)',
+            agent.agent_username,
+        )
+    logger.warning(
+        'heal_workspace_claim %s: re-materialized missing claim %s in %s',
+        agent.agent_username, claim, ns,
+    )
+    return True
 
 
 def _pod_logs_look_enospc(core_v1, ns: str, agent: FleetAgent) -> bool:

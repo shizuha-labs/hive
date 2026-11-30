@@ -6,6 +6,30 @@ class PlacementUnavailable(ValueError):
     pass
 
 
+def _workspace_claim_or_unavailable(core, claim_name: str, ns: str):
+    """Read the workspace claim, mapping an out-of-band deletion to a typed
+    failure (PLAT-12238).
+
+    A raw HTTP 404 from this read used to surface as the generic
+    ``... at stage placement (HTTP 404 Not Found)`` status message and wedge
+    the seat forever (nova carried it since 2026-09-01). A missing claim is a
+    distinct placement state: name it, so the wake path can heal it and the
+    fleet sweep can find it.
+    """
+    try:
+        return core.read_namespaced_persistent_volume_claim(
+            claim_name, ns, _request_timeout=(3, 5),
+        )
+    except Exception as exc:  # noqa: BLE001 — map k8s 404 only, rethrow the rest
+        status = getattr(exc, 'status', None)
+        if status == 404:
+            raise PlacementUnavailable(
+                f'Workspace claim {claim_name} is missing in {ns} '
+                '(deleted out-of-band); wake requires claim re-materialization'
+            ) from exc
+        raise
+
+
 PLACEMENT_FIELDS = frozenset({
     'arch', 'requires_longhorn', 'node_selector_overrides', 'node_pool',
     'node_name', 'tolerations',
@@ -28,8 +52,8 @@ def desired_placement(agent, spec, core):
     if claims:
         if claims != [agent.workspace_pvc_name]:
             raise PlacementUnavailable('Workspace claim differs from Hive identity')
-        claim = core.read_namespaced_persistent_volume_claim(
-            claims[0], provisioner._live_ns(agent), _request_timeout=(3, 5),
+        claim = _workspace_claim_or_unavailable(
+            core, claims[0], provisioner._live_ns(agent),
         )
         if not claim.metadata.uid:
             raise PlacementUnavailable('Workspace claim identity is unknown')
