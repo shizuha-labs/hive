@@ -2206,6 +2206,22 @@ def release_leases_for_agent(
         else:
             errors.append(f'{model}: revoke failed')
 
+    # PLAT-14281 (consume-on-revoke): a lease release is a lease-boundary
+    # event the deferred-wake registry must not outlive. A deferral armed
+    # for a seat whose lease just force-released ages until the 24h rot
+    # bound and re-fires stale — masking real starvation with a page about
+    # a seat that is no longer lease-starved. Clear every projected wake
+    # spelling plus the bare username so one seat keeps one clock
+    # regardless of the spelling a request used.
+    if released or yielded:
+        try:
+            from .wake_defers import clear_wake_defer
+            for key in (uname_bare, f'{uname_bare}@shizuha.com',
+                        f'{uname_bare}@agents.shizuha.io'):
+                clear_wake_defer(key)
+        except Exception:  # noqa: BLE001 — release must never raise
+            logger.warning('model-lease: post-release wake-defer consume failed')
+
     # PLAT-13883: reconcile deferred connect-wakes whenever a slot may have
     # freed. Hooking the reconcile at the RELEASE PRIMITIVE (not at each
     # stop/hibernate caller) closes the starvation window on every free
@@ -2753,6 +2769,7 @@ def _reconcile_one_pool(*, cfg, agents, email_to_teams, workload_by_team, action
         _record_holding(str(hd.get('principal') or ''), model)
 
     remaining_holders: list[dict] = list(live_holder_dicts)
+    initial_holder_count = len(remaining_holders)
     decisions_log: list[str] = []
     last_decision = None
     preempt_retry = _preempt_retry_usernames()
@@ -3429,6 +3446,22 @@ def _reconcile_one_pool(*, cfg, agents, email_to_teams, workload_by_team, action
                 dirty = True
         if dirty:
             cache.set(LEFTOVER_HOME_YIELD_CACHE_KEY, recent, None)
+    # PLAT-14281 (flip-on-slot-free): the scale-down backstop frees slots by
+    # revoking quiet holders, but the freed slot sat idle until the periodic
+    # sweep cadence — a deferred wake behind a full pool then waited for the
+    # 10-min reconcile instead of landing the moment a slot freed (the
+    # "reconcile grants when a slot frees" promise). Fire the deferred-wake
+    # reconciliation when this tick ended with net capacity: never-raises,
+    # and lease_wake_available still refuses every grant when the board is
+    # full, so preemption-consumed slots fail closed to the page.
+    if apply and initial_holder_count > len(holder_principals):
+        try:
+            from .wake_defers import reconcile_deferred_wakes
+            reconcile_deferred_wakes()
+        except Exception as exc:  # noqa: BLE001 — backstop must not break the tick
+            logger.warning(
+                'model-lease: post-reconcile wake-defer reconcile failed: %s', exc,
+            )
     out['log'].append(
         f'{model}: max_holders={max_holders} holders={sorted(holder_principals) or "-"} '
         f'wants={sorted(wants) or "-"} running={sorted(running) or "-"} '
