@@ -8368,6 +8368,53 @@ class ConnectWakeAgentView(APIView):
             return Response({'status': 'error', 'detail': f'runtime snapshot failed: {exc}'[:200]}, status=502)
         agent = next((a for a in agents if email in _lifecycle_emails(a)), None)
         if agent is None:
+            # PLAT-9670 fix leg 2: a lifecycle miss is a starvation fact only
+            # when the provisioner plane still owns the seat. Mid-epoch roster
+            # projections have dropped seats the provisioner owns ("unknown_agent"
+            # for 8 seats ×3 passes), which LOST the starvation clock exactly
+            # when the seat held urgent demand — nothing re-granted or woke on
+            # demand. Mirror the house rules before deferring: operator intent
+            # (stopped/archived) still wins; a policy-resumable row defers
+            # LOUDLY with the durable defer so the clock is preserved.
+            bare = email.partition('@')[0]
+            row = None
+            if bare:
+                try:
+                    # No .only() narrowing here: DeferredAttribute narrowing on
+                    # this model chain clones into a self-referential WHERE tree
+                    # (maximum recursion depth, reproduced in tests) — the repo
+                    # pattern for FleetAgent chains is un-narrowed.
+                    row = (FleetAgent.objects
+                           .filter(agent_username__iexact=bare)
+                           .exclude(status__in=(FleetAgent.Status.DELETING,
+                                                FleetAgent.Status.DELETED))
+                           .first())
+                except Exception:  # noqa: BLE001 — no DB plane, degrade to unknown
+                    row = None
+            if row is not None:
+                if _is_archived_username(row.agent_username):
+                    from fleet.wake_defers import clear_wake_defer
+                    clear_wake_defer(email)
+                    return Response({'status': 'archived', 'email': email}, status=409)
+                if str(row.status) == FleetAgent.Status.STOPPED:
+                    from fleet.wake_defers import clear_wake_defer
+                    clear_wake_defer(email)
+                    return Response({
+                        'status': 'operator_stopped',
+                        'email': email,
+                        'detail': 'explicitly stopped agents are not auto-wakeable',
+                    }, status=409)
+                from fleet.wake_defers import record_wake_defer
+                record_wake_defer(email, reason='await_agent_epoch')
+                logger.info(
+                    'connect-wake: EPOCH DEFER %s (provisioner row=%s status=%s)',
+                    email, row.id, row.status,
+                )
+                return Response({
+                    'status': 'epoch_waiting',
+                    'email': email,
+                    'detail': 'agent missing from this epoch snapshot; wake deferred until the next epoch',
+                }, status=202)
             return Response({'status': 'unknown_agent', 'email': email}, status=404)
         # PLAT-11902/PLAT-12264: one registry key per seat, independent of the
         # spelling this request used — dual-spelling wake requests previously

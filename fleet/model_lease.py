@@ -964,6 +964,62 @@ def agent_has_assigned_work(email: str, workload_by_email, actionable_buckets) -
     return _bucket_count((workload_by_email or {}).get(email), actionable_buckets) > 0
 
 
+def critical_primary_agents() -> set[str]:
+    """Usernames designated critical primaries (PLAT-9670 fix leg 1).
+
+    Source: ``settings.HIVE_CRITICAL_PRIMARY_AGENTS`` — comma-separated seat
+    username list (whitespace tolerated; a list/tuple/set also accepted) kept
+    by ops. Hive cannot invent page fences, so the set is config, not code.
+
+    The fence is DEMAND-FENCED: a listed seat is exempt from lease-based
+    hibernation (``FILL none reason=kv_residency_full`` scale-off and the
+    scale-plan stop) ONLY while it owns personal in_progress/in_review
+    assignments — the worthiness signal already exists (`assigned_tasks` via
+    ``_actionable_buckets_for_personal_keep``), the residency paths simply
+    ignored demand when the pool was full. Unlisted or listed-but-idle seats
+    schedule byte-for-byte unchanged; an unconditional keep-warm is explicitly
+    NOT the policy (lease exclusivity still applies).
+    """
+    raw = getattr(settings, 'HIVE_CRITICAL_PRIMARY_AGENTS', '') or ''
+    if isinstance(raw, str):
+        return {item.strip().lower() for item in raw.split(',') if item.strip()}
+    if isinstance(raw, (list, tuple, set)):
+        return {str(item).strip().lower() for item in raw if str(item).strip()}
+    return set()
+
+
+def critical_primary_demand_holders(
+    *, members, workload_by_email, actionable_buckets,
+) -> set[str]:
+    """Sub-set of ``members`` that are demand-fenced critical primaries (PLAT-9670).
+
+    A seat is fenced when BOTH hold: it is on the page fence
+    (``critical_primary_agents``) AND its Pulse cards show personal
+    in_progress/in_review assignments (demand, not operator hold). Domain
+    projections follow ``_email_identity_keys`` so @agents.shizuha.io cards
+    match a @shizuha.com projection.
+    """
+    page_fence = critical_primary_agents()
+    if not page_fence:
+        return set()
+    fenced: set[str] = set()
+    for member in members or ():
+        uname = str(getattr(member, 'username', '') or '').strip().lower()
+        if not uname or uname not in page_fence:
+            continue
+        keep_buckets = _actionable_buckets_for_personal_keep(
+            getattr(member, 'teams', None) or (), actionable_buckets,
+        )
+        if not keep_buckets:
+            continue
+        member_email = str(getattr(member, 'email', '') or '').strip().lower()
+        for key in _email_identity_keys(member_email) or (uname,):
+            if agent_has_assigned_work(key, workload_by_email, keep_buckets):
+                fenced.add(uname)
+                break
+    return fenced
+
+
 def agent_has_unread_dm(email: str, unread_by_email) -> bool:
     """True when Connect has undelivered/unread work for this agent email."""
     email = str(email or '').strip().lower()
@@ -1683,7 +1739,8 @@ def decide_lease(
 
 def scale_plan(*, members: list[PoolMember], holder: str | None = None,
                holders: set[str] | list[str] | None = None,
-               active: set[str] | None = None) -> dict[str, bool]:
+               active: set[str] | None = None,
+               exempt: set[str] | None = None) -> dict[str, bool]:
     """Desired running-state: current holders and active runtimes stay up.
 
     ``holders`` is the multi-holder set (principals). ``holder`` is kept for
@@ -1693,8 +1750,14 @@ def scale_plan(*, members: list[PoolMember], holder: str | None = None,
     active but absent from Cortex's board when its hard lease expires between
     request admission and this periodic Hive tick.  Keeping it running lets the
     in-flight response finish; the next quiet tick may hibernate it normally.
+
+    ``exempt`` (PLAT-9670 fix leg 1) holds demand-fenced critical primaries:
+    a page-fenced seat owning personal WIP stays desired-up past a hard-expired
+    active fence — lease hibernation must not kill a seat while it holds
+    urgent assignments, even when KV residency is TTL-protected.
     """
     active = active or set()
+    exempt = exempt or set()
     wanted: set[str] = set()
     if holders:
         wanted.update(str(h) for h in holders if h)
@@ -1702,7 +1765,9 @@ def scale_plan(*, members: list[PoolMember], holder: str | None = None,
         wanted.add(str(holder))
     return {
         m.username: (
-            principal_for(m.username) in wanted or m.username in active
+            principal_for(m.username) in wanted
+            or m.username in active
+            or m.username in exempt
         )
         for m in members
     }
@@ -2533,6 +2598,15 @@ def _reconcile_one_pool(*, cfg, agents, email_to_teams, workload_by_team, action
         members.append(PoolMember(username=uname, email=email, teams=teams,
                                   last_held_at=float(history.get(uname, 0.0) or 0.0)))
 
+    # PLAT-9670 fix leg 1: demand-fenced critical primaries (page fence +
+    # personal WIP cards) schedule unchanged until the residency paths
+    # try to scale them off.
+    exempt_primaries = critical_primary_demand_holders(
+        members=members,
+        workload_by_email=workload_by_email,
+        actionable_buckets=actionable_buckets,
+    )
+
     unseated_by_team = unseated_workload_by_team(
         members=members,
         by_username=by_username,
@@ -3338,10 +3412,15 @@ def _reconcile_one_pool(*, cfg, agents, email_to_teams, workload_by_team, action
     # TTL-protected (operator 2026-08-27). The 15m active-grace otherwise
     # keeps haru/ren running while they hammer residency_full.
     if residency_full:
+        held = {
+            uname for uname in active_continuity
+            if uname in exempt_primaries
+        }
         dropped = {
             uname for uname in active_continuity
             if principal_for(uname) not in holder_principals
             and principal_for(uname) not in resident_principals
+            and uname not in exempt_primaries
         }
         if dropped:
             active_continuity -= dropped
@@ -3350,10 +3429,16 @@ def _reconcile_one_pool(*, cfg, agents, email_to_teams, workload_by_team, action
                     f'SCALE off principal={principal_for(uname)} '
                     f'reason=kv_residency_full'
                 )
+        for uname in sorted(held):
+            decisions_log.append(
+                f'SCALE hold principal={principal_for(uname)} '
+                f'reason=critical_primary'
+            )
     out['scale'] = scale_plan(
         members=members,
         holders=holder_principals,
         active=active_continuity,
+        exempt=exempt_primaries,
     )
     yielder = getattr(client, 'yield_homes', None)
     if apply and cortex_leases and callable(yielder):
