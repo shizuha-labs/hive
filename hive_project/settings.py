@@ -644,6 +644,13 @@ SHIZUHA_ID_STEPUP_VERIFY_TIMEOUT_SECONDS = float(
 # closed (no unauthenticated requests are accepted).
 HIVE_CONNECT_HMAC_SECRET = os.environ.get('HIVE_CONNECT_HMAC_SECRET', '')
 
+# HIVE-671: dedicated key for the personal-agent Connect workload envelope.
+# Distinct from HIVE_SERVICE_SIGNING_KEY so the dual-accept window cannot
+# weaken the Admin membership contract. Signs with this key only when
+# HIVE_SIGNING_KEY_CUTOVER is true and the key is present.
+HIVE_WORKLOAD_SIGNING_KEY = os.environ.get('HIVE_WORKLOAD_SIGNING_KEY', '')
+HIVE_SIGNING_KEY_CUTOVER = os.environ.get('HIVE_SIGNING_KEY_CUTOVER', '').lower() == 'true'
+
 # HIVE-609 temporary containment while PLAT-4159 lands the owner/epoch/resource-
 # fenced authority reducer. Remove this flag when that projection ships.
 HIVE609_TEMP_FRESHNESS_PRECEDENCE = os.getenv(

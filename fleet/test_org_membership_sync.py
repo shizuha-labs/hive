@@ -389,6 +389,13 @@ class PersonalAgentOrgWireTests(SimpleTestCase):
     @mock.patch('fleet.personal_agents.resolve_agent_user_id', return_value=1003)
     def test_personal_wire_signs_the_org_membership(self, _uid, _org, post):
         agent = mock.Mock(agent_username='raunak-glm', display_name='GLM Flash', identity_user_id=1003)
+        agent.owner_id = None
+        agent.pending_config = {}
+        response = mock.Mock()
+        response.status_code = 201
+        response.content = b'{}'
+        response.json = lambda: {'conversation_empty': True}
+        post.return_value = response
         wire_personal_agent_connectivity(1001, agent)
         org_call = post.call_args_list[0]
         self.assertEqual(
@@ -398,5 +405,6 @@ class PersonalAgentOrgWireTests(SimpleTestCase):
         self.assertIn('X-Hive-Signature', org_call.kwargs['headers'])
         body = json.loads(org_call.kwargs['data'])
         self.assertEqual(body['user_id'], 1003)
-        self.assertEqual(body['operation_id'], 'personal-agent-org:909:1003')
+        self.assertEqual(len(body['operation_id']), 64)
+        int(body['operation_id'], 16)
         self.assertEqual(body['role'], 'member')

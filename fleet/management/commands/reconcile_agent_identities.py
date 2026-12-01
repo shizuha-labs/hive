@@ -155,6 +155,16 @@ class Command(BaseCommand):
                     self.stdout.write(f'[dry-run] would retire identity orphan {un}')
                     reaped.append(un)
                     continue
+                # HIVE-671: revoke connectivity BEFORE any destructive actuator.
+                if getattr(agent, 'owner_id', None) is not None:
+                    from fleet.personal_agents import revoke_personal_agent_connectivity
+                    if not revoke_personal_agent_connectivity(
+                        agent.owner_id, agent, reason='reap-archived-tombstone',
+                    ):
+                        self.stdout.write(
+                            f'SKIP reap {un}: connectivity revoke failed (fail-closed)'
+                        )
+                        continue
                 from fleet.lifecycle import retire_fleet_agent
                 retire_fleet_agent(
                     agent,
