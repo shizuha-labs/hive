@@ -505,17 +505,22 @@ for container in (hive,):
         "true" if h725_mode == "steady" else "false",
     )
     # HIVE-671: only the web producer may hold the dedicated Hive signing
-    # key. Keep cutover disabled until the coordinated verifier/code PRs
-    # are merged, deployed, and live-canary ready. The pre-verifier image
-    # ignores the extra env; cutover=false keeps the shared HMAC fallback
-    # authoritative until the reviewed cutover step. The secret is
-    # provisioned create-once in shizuha-hive (hive-service-signing-key/key).
+    # key. Cutover is now flipped to `true` per the reviewed cutover step
+    # (CoS unblocker live-check 2026-11-14: secret provisioned create-once
+    # in shizuha + shizuha-hive; Connect and Admin verifiers carry the same
+    # key via HIVE_SERVICE_SIGNING_KEY secretKeyRef — steps 1–2 verified).
+    # The dedicated key is now authoritative for the Hive producer; the
+    # shared HMAC fallback is retained as the documented rollback (revert
+    # this default through the ring, no hand-built image, no set image).
+    # Lifecycle evidence comes from the HIVE-671 two-owner/retry/offboard +
+    # tamper/replay canary posted to HIVE-1216 (step 4); never secret
+    # material.
     ensure_env_from_secret(
         container, "HIVE_SERVICE_SIGNING_KEY",
         "hive-service-signing-key", "key",
         optional=True,
     )
-    ensure_env(container, "HIVE_SIGNING_KEY_CUTOVER", "false")
+    ensure_env(container, "HIVE_SIGNING_KEY_CUTOVER", "true")
 
 # K3s NetworkPolicy observes kubelet HTTP probes through CNI source
 # NAT on this fleet. Pin backend probes to loopback so reconciling the
