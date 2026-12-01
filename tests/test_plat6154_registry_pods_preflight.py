@@ -52,6 +52,15 @@ class RegistryPodsPreflightTests(unittest.TestCase):
         # before any registry metadata is touched.
         self.assertLess(self.run_script.index(ASSERTION), self.run_script.index("APT_ENDPOINT="))
 
+    def test_assertion_runs_as_the_canary_identity(self):
+        # HIVE-3032: the shared deployer holds the cluster-wide observation
+        # read. This negative is scoped to the canary, so it must run before
+        # the context switches back to the shared deployer.
+        self.assertLess(
+            self.run_script.index(ASSERTION),
+            self.run_script.index('--user="${SHARED_USER}"'),
+        )
+
     def test_controlled_grant_of_registry_pods_get_fails_the_gate(self):
         # A kubectl auth can-i that answers `yes` for `get pods -n registry`
         # must make the gate fail with the intended overbroad diagnostic

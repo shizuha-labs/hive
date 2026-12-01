@@ -213,17 +213,16 @@ jobs:
             require_no "${verb} fleet PVCs must stay forbidden" \
               "$verb" persistentvolumeclaims -n shizuha-fleet
           done
+          # PLAT-6154, scoped to the canary identity (HIVE-3032). The canary
+          # does the fleet checks and must not read registry Pods. The shared
+          # deployer still holds the cluster-wide observation read that the
+          # longhorn admission snapshot uses, so this negative runs before the
+          # switch back. A re-grant to the canary fails here.
+          require_no 'registry Pod reads must stay forbidden' get pods -n registry
 
           # Registry endpoints and node addresses are shared-deployer reads.
           kubectl config set-context "${SHARED_CONTEXT}" \
             --user="${SHARED_USER}" >/dev/null
-
-          # PLAT-6154: registry Pod reads must stay forbidden. The canary reads
-          # cache-node topology from EndpointAddress.nodeName / Service metadata
-          # (allowed); a Pod read in the registry namespace would require the
-          # deliberately absent origin-ci-deployer grant that PLAT-4692/PLAT-5595
-          # once granted overbroad. Assert the negative so a re-grant fails here.
-          require_no 'registry Pod reads must stay forbidden' get pods -n registry
 
           # EndpointAddress.nodeName is the canonical cache-node source. Reading
           # a registry Pod would require a deliberately absent permission.
