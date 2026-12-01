@@ -169,6 +169,24 @@ jobs:
               exit 21
             }
           }
+          # HIVE-3032: pods/log belongs to origin-ci-fleet-netpol-canary, not
+          # the shared deployer (ORIG-120). Mint a short-lived token and run
+          # the fleet checks as that account. Registry and node reads below
+          # stay on the shared deployer, which restores itself afterwards.
+          test "$(kubectl auth can-i create \
+            serviceaccounts/origin-ci-fleet-netpol-canary \
+            --subresource=token -n origin)" = yes
+          CANARY_TOKEN="$(kubectl create token \
+            origin-ci-fleet-netpol-canary -n origin --duration=2h)"
+          test -n "${CANARY_TOKEN}"
+          kubectl config set-credentials origin-ci-fleet-netpol-canary \
+            --token="${CANARY_TOKEN}" >/dev/null
+          SHARED_CONTEXT="$(kubectl config current-context)"
+          SHARED_USER="$(kubectl config view --minify \
+            -o jsonpath='{.contexts[0].context.user}')"
+          kubectl config set-context "${SHARED_CONTEXT}" \
+            --user=origin-ci-fleet-netpol-canary >/dev/null
+          unset CANARY_TOKEN
           require_yes 'create bounded Job' create jobs.batch -n shizuha-fleet
           # PLAT-13755 / SCLI-553 / SCLI-716 floor: watch on fleet pods is
           # reserved for the dedicated discovery identity. This canary (and the
@@ -196,6 +214,10 @@ jobs:
               "$verb" persistentvolumeclaims -n shizuha-fleet
           done
 
+          # Registry endpoints and node addresses are shared-deployer reads.
+          kubectl config set-context "${SHARED_CONTEXT}" \
+            --user="${SHARED_USER}" >/dev/null
+
           # PLAT-6154: registry Pod reads must stay forbidden. The canary reads
           # cache-node topology from EndpointAddress.nodeName / Service metadata
           # (allowed); a Pod read in the registry namespace would require the
@@ -216,6 +238,11 @@ jobs:
           # Use Ready fleet placement only as a schedulable-node inventory; the
           # canary never enters or mutates the selected agent Pod. Prefer a node
           # different from apt-cache and state honestly when topology prevents it.
+          # Fleet pod inventory, the probe Job, and its logs are canary-identity
+          # operations. The registry and node reads above stayed on the shared
+          # deployer.
+          kubectl config set-context "${SHARED_CONTEXT}" \
+            --user=origin-ci-fleet-netpol-canary >/dev/null
           CANARY_NODE=''
           FALLBACK_NODE=''
           while IFS=$'\t' read -r node ready; do
