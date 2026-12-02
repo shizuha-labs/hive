@@ -2684,3 +2684,43 @@ class KeepResidentLeaseStopExemptionTests(SimpleTestCase):
         )
         self.assertIn('STOP yuna', stdout.getvalue())
         self.assertNotIn('KEEP yuna — reserved conversational seat', stdout.getvalue())
+
+
+class CapacityRecoveryWakeTests(SimpleTestCase):
+    def test_hibernated_capacity_seat_wakes_without_demand_once_model_returns(self):
+        actions = decide_on_demand_actions(
+            agents=[{
+                **_agent('riko', enabled=False, status='hibernated'),
+                'model': 'cortex/grok',
+                'hibernation_reason': (
+                    'model cortex/grok has no serviceable capacity; '
+                    'hibernating until capacity returns'
+                ),
+            }],
+            rosters=[_roster('engineering', ['riko'])],
+            workload_by_email={},
+            workload_by_team={},
+            unread_by_email={},
+            unserviceable_models=frozenset(),
+        )
+        starts = [a for a in actions if a.username == 'riko' and a.action == 'start']
+        self.assertEqual(len(starts), 1)
+        self.assertIn('without a demand signal', starts[0].reason)
+
+    def test_still_unserviceable_capacity_seat_stays_down(self):
+        actions = decide_on_demand_actions(
+            agents=[{
+                **_agent('riko', enabled=False, status='hibernated'),
+                'model': 'cortex/grok',
+                'hibernation_reason': 'hibernating until capacity returns',
+            }],
+            rosters=[_roster('engineering', ['riko'])],
+            workload_by_email={},
+            workload_by_team={},
+            unread_by_email={},
+            unserviceable_models=frozenset({'grok'}),
+        )
+        self.assertEqual(
+            [a for a in actions if a.username == 'riko' and a.action == 'start'],
+            [],
+        )
