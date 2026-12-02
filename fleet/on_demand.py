@@ -685,6 +685,28 @@ def agent_reserved_warm_seat(
     return agent_warm_pool_size(agent) >= 1 or bool(teams_keep_resident(teams))
 
 
+_CAPACITY_HIBERNATION_MARKERS = (
+    'no serviceable capacity',
+    'until capacity returns',
+    'until capacity recovers',
+    'provider rate/usage limited',
+)
+
+
+def capacity_recovery_wake(agent, unserviceable_models) -> bool:
+    """True when a capacity hibernation should resume without new demand.
+
+    Does not claim the provider recovered. The caller must already have
+    observed the model leave the unserviceable set.
+    """
+    if agent_enabled(agent) or not agent_eligible_to_start(agent):
+        return False
+    if agent_model_unserviceable(agent, unserviceable_models):
+        return False
+    reason = str(agent.get('hibernation_reason') or '').lower()
+    return any(marker in reason for marker in _CAPACITY_HIBERNATION_MARKERS)
+
+
 def agent_model_unserviceable(
     agent: dict[str, Any],
     unserviceable_models: frozenset[str] | None,
@@ -841,6 +863,19 @@ def decide_on_demand_actions(
             # No capacity behind this agent's model: waking it only buys a
             # provider_pool_dry loop. The same work/DM demand re-wakes it as
             # soon as Cortex serves the model again.
+            continue
+        if capacity_recovery_wake(agent, unserviceable_models):
+            # PLAT-10893: a capacity hibernation must resume when the model is
+            # serviceable again even if no DM or queue item arrived.
+            actions.append(OnDemandAction(
+                action='start',
+                agent_id=aid,
+                username=agent_username(agent),
+                reason='provider capacity recovered; wake without a demand signal',
+                teams=tuple(sorted(member_teams)),
+            ))
+            acted_agents.add(aid)
+            planned_start_emails.add(email)
             continue
         if workload_count(workload_by_email.get(email), ACTIONABLE_BUCKETS) > 0:
             actions.append(OnDemandAction(
