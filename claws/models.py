@@ -249,6 +249,90 @@ class MarketplaceTemplate(models.Model):
         return super().save(*args, **kwargs)
 
 
+_SEMVER_RE = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?')
+
+
+class TemplatePack(models.Model):
+    """A catalog pack: a versioned bundle of published marketplace templates.
+
+    VEN-269. A pack never duplicates template artifacts. It references them,
+    and the publish gate refuses a pack whose references do not resolve to
+    published templates or whose declared compatibility the members cannot
+    satisfy. Versions are immutable once published.
+    """
+
+    class Status(models.TextChoices):
+        DRAFT = 'draft', 'Draft'
+        REVIEWED = 'reviewed', 'Reviewed'
+        PUBLISHED = 'published', 'Published'
+        DEPRECATED = 'deprecated', 'Deprecated'
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    slug = models.SlugField(max_length=80, validators=[org_template_slug_validator])
+    version = models.CharField(max_length=32)
+    summary = models.CharField(max_length=280, blank=True, default='')
+    publisher = models.CharField(max_length=255)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    spine_compat = models.JSONField(default=_json_dict_default, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['slug', '-version']
+        constraints = [models.UniqueConstraint(fields=['slug', 'version'], name='uniq_template_pack_slug_version')]
+
+    def clean(self):
+        self.slug = (self.slug or '').strip().lower()
+        org_template_slug_validator(self.slug)
+        if not _SEMVER_RE.fullmatch(self.version or ''):
+            raise ValidationError({'version': 'must be a semantic version'})
+        if not (self.publisher or '').lower().endswith('@shizuha.com'):
+            raise ValidationError({'publisher': 'v1 publishers must be internal Shizuha actors'})
+        if self.status in (self.Status.REVIEWED, self.Status.PUBLISHED):
+            self._assert_publish_coherent()
+
+    def _assert_publish_coherent(self):
+        """Refs resolve to published templates and satisfy the declared spine."""
+        refs = list(self.template_refs.all()) if self.pk else []
+        if not refs:
+            raise ValidationError({'template_refs': 'a reviewed pack must reference at least one template'})
+        required_spine = (self.spine_compat or {}).get('spine')
+        for ref in refs:
+            template = ref.template
+            if template.status != MarketplaceTemplate.Status.PUBLISHED:
+                raise ValidationError({
+                    'template_refs': f'{template.slug}@{template.version} is {template.status}, not published',
+                })
+            if required_spine and (template.compatibility or {}).get('spine') != required_spine:
+                raise ValidationError({
+                    'spine_compat': f'{template.slug}@{template.version} does not satisfy spine {required_spine}',
+                })
+
+    def save(self, *args, **kwargs):
+        if self.pk:
+            previous = type(self).objects.filter(pk=self.pk).first()
+            if previous and previous.status == self.Status.PUBLISHED:
+                immutable = ('slug', 'version', 'summary', 'publisher', 'spine_compat')
+                changed = [field for field in immutable if getattr(previous, field) != getattr(self, field)]
+                if changed:
+                    raise ValidationError({'published': f'published pack versions are immutable: {", ".join(changed)}'})
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class PackTemplateRef(models.Model):
+    """One pack member. The template is referenced, never copied."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    pack = models.ForeignKey(TemplatePack, on_delete=models.CASCADE, related_name='template_refs')
+    template = models.ForeignKey(MarketplaceTemplate, on_delete=models.PROTECT, related_name='pack_refs')
+    position = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ['position']
+        constraints = [models.UniqueConstraint(fields=['pack', 'template'], name='uniq_pack_template_ref')]
+
+
 class MarketplaceTemplateAuditEvent(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     template = models.ForeignKey(MarketplaceTemplate, on_delete=models.PROTECT, related_name='audit_events')
