@@ -385,7 +385,7 @@ spec:
               effect: NoSchedule
           containers:
             - name: reconciler
-              image: localhost:30500/shizuha-hive:hive-60739d7
+              image: localhost:30500/shizuha-hive:hive-4ef77fc
               imagePullPolicy: IfNotPresent
               command: ["sh", "-c", "python manage.py shell < /scripts/reconcile_liveness.py"]
               env:
