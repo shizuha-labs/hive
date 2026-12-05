@@ -2916,6 +2916,9 @@ def native_agent_runtime_contract_drift(agent: FleetAgent, target_image: str) ->
             or _native_log_contract_drifted(deploy.spec.template.spec, agent)
             # PLAT-12035: reconnect-state volume drift joins the same probe.
             or _reconnect_state_volume_drifted(deploy.spec.template.spec, container)
+            # PLAT-14502: credential materialization env/file refs miss the
+            # typed contract — same full-set-both-ways repair family.
+            or _credential_contract_drifted(container, agent)
             or placement_drift
         )
     except Exception as exc:  # noqa: BLE001 - retry rather than assert false convergence
@@ -3083,6 +3086,173 @@ def _broker_contract_volumes() -> list[client.V1Volume]:
             ),
         ),
     ]
+
+
+# PLAT-14502: pod-plane projection consumer for team credential materializations.
+# PLAT-5869 acceptance item 3's runtime leg was narrowed out at close; the live
+# ring had zero materialized `*_FILE` QA handles or team-secret mounts anywhere
+# (ichi probe 2026-12-05: hydrogen/zen/nami pod env all zero). This renders the
+# handle-only HiveCredential contract into the pod spec the same way the MCP
+# trust keyring above renders: values live ONLY in projected secret-volume files,
+# env carries the `<PURPOSE>_FILE` NAME (a path) and never a value.
+_CREDENTIAL_FILE_DIR = '/run/credentials'
+_CREDENTIAL_VOLUME_PREFIX = 'credential-materialization'
+
+
+def _credential_secret_ref_parts(secret_ref: str):
+    """Parse `k8s-secret://{namespace}/{secret-name}#{KEY}` typed handles.
+
+    Returns (namespace, secret_name, key) or None for non-typed refs. Fail-closed:
+    a malformed ref never projects."""
+    ref = (secret_ref or '').strip()
+    if not ref.startswith('k8s-secret://'):
+        return None
+    body = ref[len('k8s-secret://'):]
+    key_part = ''
+    if '#' in body:
+        body, key_part = body.split('#', 1)
+    parts = body.split('/', 1)
+    if len(parts) != 2 or not all(p.strip() for p in parts) or not key_part.strip():
+        return None
+    return parts[0].strip(), parts[1].strip(), key_part.strip()
+
+
+def _credential_contract_render(agent):
+    """Resolve the agent's active HiveCredential grants into `*_FILE` projections.
+
+    Typed predicate mirrors the views-plane signed contract
+    (`fleet.views._credential_materialization_contract`): a grant renders only
+    when active AND (scope=AGENT, or scope=TEAM whose organization/team pair is
+    actively eligible on the FleetAgent row AND the seat is Pulse-rostered into
+    that team). Values render ONLY as projected secret-volume files mounted
+    read-only; env holds `<PURPOSE>_FILE` names (paths) — values never appear in
+    API/env/log/Pulse/wiki. Grant/eligibility withdrawal shrinks this render;
+    the shrink is the pod-plane scrub signal (drift → converge → re-roll),
+    absorbing the daemon's payload-withdrawal scrub on the revoke axis.
+
+    Returns (volumes, mounts, env_vars, warnings). Refs whose typed namespace is
+    not the provisioned namespace are skipped loudly — cross-namespace Secret
+    mounts are impossible in k8s and must not be attempted.
+    """
+    from .models import FleetAgentTeamCredentialEligibility, HiveCredential
+    from django.db.models import Q
+
+    materializations: dict[str, list[client.V1KeyToPath]] = {}
+    mounts: list[client.V1VolumeMount] = []
+    env_vars: list[client.V1EnvVar] = []
+    warnings: list[str] = []
+    try:
+        eligible_pairs = set(
+            FleetAgentTeamCredentialEligibility.objects.filter(
+                agent=agent, is_active=True,
+            ).values_list('organization_slug', 'team_slug')
+        )
+        roster_teams = _roster_teams_for_username(
+            _role_credential_roster_cache() or {},
+            (agent.agent_username or '').strip().lower(),
+        )
+    except Exception as exc:  # noqa: BLE001 — render failure is fail-closed, not noisy projection
+        warnings.append(
+            f'credential-materialization: typed predicate failed ({exc!r}); projecting nothing'
+        )
+        return [], [], env_vars, warnings
+
+    pairs = eligible_pairs
+    if roster_teams:
+        pairs = {
+            (organization_slug, team_slug)
+            for organization_slug, team_slug in eligible_pairs
+            if team_slug in roster_teams
+        }
+    credentials = HiveCredential.objects.filter(is_active=True).filter(
+        Q(scope=HiveCredential.Scope.AGENT, agent=agent)
+        | (Q(scope=HiveCredential.Scope.TEAM) if pairs else Q(pk=None))
+    ).order_by('scope', 'organization_slug', 'team_slug', 'provider', 'purpose', 'id')
+
+    projected_ns = fleet_namespace()
+    seen_keys: set[tuple[str, str, str]] = set()
+    for credential in credentials:
+        pairs_ok = credential.scope == HiveCredential.Scope.AGENT or (
+            credential.organization_slug,
+            credential.team_slug,
+        ) in pairs
+        if not pairs_ok:
+            continue
+        parts = _credential_secret_ref_parts(credential.secret_ref)
+        if parts is None:
+            warnings.append(
+                f'credential-materialization: grant {credential.id} has a malformed '
+                f'secret_ref; skipped (fail-closed)'
+            )
+            continue
+        ref_ns, ref_name, ref_key = parts
+        if ref_ns != projected_ns:
+            warnings.append(
+                f'credential-materialization: grant {credential.id} typed handle targets '
+                f'namespace {ref_ns!r} != provisioned namespace {projected_ns!r}; skipped '
+                '(cross-namespace Secret mounts are impossible — mirror the Secret into '
+                'the provisioned namespace to materialize)'
+            )
+            continue
+        dedupe = (ref_ns, ref_name, ref_key)
+        if dedupe in seen_keys:
+            continue
+        seen_keys.add(dedupe)
+        materializations.setdefault(ref_name, []).append(
+            client.V1KeyToPath(key=ref_key, path=f'{credential.purpose}')
+        )
+        volume_name = f'{_CREDENTIAL_VOLUME_PREFIX}-{ref_name}'.lower()
+        file_path = f'{_CREDENTIAL_FILE_DIR}/{credential.purpose}'
+        env_vars.append(client.V1EnvVar(name=f'{credential.purpose}_FILE', value=file_path))
+        mounts.append(client.V1VolumeMount(
+            name=volume_name, mount_path=file_path, sub_path=credential.purpose,
+            read_only=True,
+        ))
+
+    volumes = [
+        client.V1Volume(
+            name=f'{_CREDENTIAL_VOLUME_PREFIX}-{ref_name}'.lower(),
+            secret=client.V1SecretVolumeSource(
+                secret_name=ref_name,
+                default_mode=0o400,
+                items=items,
+            ),
+        )
+        for ref_name, items in materializations.items()
+    ]
+    return volumes, mounts, env_vars, warnings
+
+
+def _credential_contract_volumes_safe(agent) -> list[client.V1Volume]:
+    """Pod-level volumes for the credential materialization contract (fail-closed)."""
+    try:
+        volumes, _, _, warnings = _credential_contract_render(agent)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('credential-materialization volumes render failed (%s); projecting nothing', exc)
+        return []
+    for warning in warnings:
+        logger.warning('%s', warning)
+    return volumes
+
+
+def _credential_contract_drifted(container, agent) -> bool:
+    """True when the live container's materialization env/file refs miss the contract.
+
+    Full set both ways (same repair family as _lane_env_drifted): a key Hive
+    stopped rendering is drift exactly like a key Hive started rendering."""
+    try:
+        _, _, desired_env_vars, _ = _credential_contract_render(agent)
+    except Exception:  # noqa: BLE001
+        return True
+    desired = {e.name: e.value or '' for e in desired_env_vars}
+    live_env = {
+        getattr(e, 'name', None): (getattr(e, 'value', '') or '')
+        for e in (getattr(container, 'env', None) or [])
+        if isinstance(getattr(e, 'name', None), str)
+    }
+    rendered_now = {name for name in live_env if name.endswith('_FILE')}
+    return {name: live_env.get(name, '') for name in desired} != desired \
+        or rendered_now != set(desired)
 
 
 def _reconnect_state_volume_drifted(spec, container) -> bool:
@@ -6122,6 +6292,19 @@ def _agent_container(agent: FleetAgent, has_broker: bool = False, has_dind: bool
         volume_mounts.append(client.V1VolumeMount(name='fleet-ssh-home', mount_path='/home/agent/.ssh'))
     readiness = None
     command = None
+    # PLAT-14502: pod-plane projection consumer — team credential materializations
+    # render as projected read-only secret-volume files; env carries only the
+    # `<PURPOSE>_FILE` path names (zero raw values ever in env/log/API).
+    cred_warnings = []
+    try:
+        _, cred_mounts, cred_env_vars, cred_warnings = _credential_contract_render(agent)
+        volume_mounts.extend(cred_mounts)
+        env.extend(cred_env_vars)
+    except Exception as exc:  # noqa: BLE001 — projection failure must not break the seat
+        logger.warning('credential-materialization render failed for %s (%s); projecting nothing',
+                       agent.agent_username, exc)
+    for warning in cred_warnings:
+        logger.warning('%s', warning)
     if has_broker:
         # Generic broker wiring — correct for ANY broker-consuming image: mount
         # the shared UDS dir + point the agent at the socket (PLAT-169 reads
@@ -6469,6 +6652,10 @@ def _build_pod_spec(agent: FleetAgent, *, forgejo_secret_name: str | None = None
                 ),
                 client.V1Volume(name='fleet-ssh-home', empty_dir=client.V1EmptyDirVolumeSource()),
             ] if agent.hostplane_ssh else []),
+            # PLAT-14502: team credential materializations — projected secret
+            # volumes whose values live only in read-only files under
+            # /run/credentials; env carries the `<PURPOSE>_FILE` names.
+            *(_credential_contract_volumes_safe(agent)),
         ],
     )
 
