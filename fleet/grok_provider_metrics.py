@@ -39,8 +39,32 @@ def _has_routable_xai_capacity(agent: FleetAgent, *, now) -> bool:
     return any(quota_routing_eligible(entry, now=now) for entry in entries)
 
 
-def to_prometheus(*, now=None) -> str:
+def _live_deployment_names() -> set[str] | None:
+    """Names of agent deployments, or None when the cluster cannot be read.
+
+    None means "do not discriminate" so a kube outage does not relabel every
+    seat as registry drift. An empty set means the census succeeded and no
+    agent deployment exists.
+    """
+    try:
+        from .provisioner import fleet_namespace, get_k8s_client
+        _, apps, _ = get_k8s_client()
+        items = apps.list_namespaced_deployment(
+            fleet_namespace(), _request_timeout=(3, 5),
+        ).items
+    except Exception:
+        return None
+    return {
+        item.metadata.name
+        for item in items
+        if item.metadata and str(item.metadata.name or '').startswith('agent-')
+    }
+
+
+def to_prometheus(*, now=None, deployment_names: set[str] | None = None) -> str:
     now = now or timezone.now()
+    if deployment_names is None:
+        deployment_names = _live_deployment_names()
     lines = [
         '# HELP shizuha_agent_provider_healthy Model provider reachable (1) or unavailable (0).',
         '# TYPE shizuha_agent_provider_healthy gauge',
@@ -48,18 +72,27 @@ def to_prometheus(*, now=None) -> str:
         '# TYPE shizuha_agent_capacity_unavailable gauge',
         '# HELP hive_model_fallback_active Platform-managed model fallback armed for this seat (1) or not (0).',
         '# TYPE hive_model_fallback_active gauge',
+        '# HELP shizuha_agent_registry_drift Seat has no matching deployment (1). Not a capacity signal.',
+        '# TYPE shizuha_agent_registry_drift gauge',
     ]
     for agent in _enabled_grok_agents():
-        healthy = 1 if _has_routable_xai_capacity(agent, now=now) else 0
         labels = f'agent="{agent.agent_username}",backend="grok_build"'
-        lines.append(f'shizuha_agent_provider_healthy{{{labels}}} {healthy}')
-        lines.append(f'shizuha_agent_capacity_unavailable{{{labels}}} {1 - healthy}')
-        # PLAT-13235 condition 1 (observability) + condition 3 (attribution):
-        # the platform-managed tail must be visible per seat, with from/to
-        # labels so quota accounting can attribute two-model traffic while the
-        # flag is on. Rows persist the chain only via the
-        # runtime_lane.managed_model_fallbacks chokepoint, so an armed series
-        # here always reflects the operator-gated flag — never a hidden chain.
+        missing = (
+            deployment_names is not None
+            and agent.deployment_name not in deployment_names
+        )
+        if missing:
+            lines.append(f'shizuha_agent_provider_healthy{{{labels}}} 0')
+            lines.append(f'shizuha_agent_capacity_unavailable{{{labels}}} 0')
+            lines.append(f'shizuha_agent_registry_drift{{{labels}}} 1')
+        else:
+            healthy = 1 if _has_routable_xai_capacity(agent, now=now) else 0
+            lines.append(f'shizuha_agent_provider_healthy{{{labels}}} {healthy}')
+            lines.append(f'shizuha_agent_capacity_unavailable{{{labels}}} {1 - healthy}')
+            lines.append(f'shizuha_agent_registry_drift{{{labels}}} 0')
+        # PLAT-13235: the platform-managed tail stays visible per seat even
+        # when the seat has no deployment. Drift is not capacity, and it is
+        # not a reason to hide the fallback chain.
         chain = [s for s in (agent.model_fallbacks or []) if isinstance(s, dict)]
         tail_model = str(chain[0].get('model') or '') if chain else ''
         fb_labels = (
