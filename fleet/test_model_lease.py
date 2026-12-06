@@ -3411,3 +3411,43 @@ class UnmetFloorSeaterTests(SimpleTestCase):
         )
         self.assertEqual(d.action, 'grant')
         self.assertEqual(d.holder, 'agent-scout')
+
+
+class PLAT14495DualSignalBandTests(SimpleTestCase):
+    """PLAT-14495: a seat holding assigned work AND undelivered DMs must
+    classify `assigned_tasks` (the stronger grant band) — the reconcile pass
+    ranks the `assigned` set solely on the reason string, so the first-match
+    `unread_dm` artifact misranked dual-signal seats (hiro: 9 assigned tasks
+    incl. urgent in_progress) and skipped them with lease_pool_full."""
+
+    def test_dual_signal_seat_ranks_assigned_tasks(self):
+        ok, reason, personal = agent_lease_worthiness(
+            email='hiro@shizuha.com', teams=('engineering',),
+            workload_by_team={}, workload_by_email={'hiro@shizuha.com': {'ready': 7}},
+            unread_by_email={'hiro@shizuha.com': 2}, alerts_by_email={},
+            actionable_buckets=('ready', 'in_progress'),
+        )
+        self.assertEqual((ok, reason, personal), (True, 'assigned_tasks', True))
+
+    def test_dm_only_seat_still_reads_unread_dm(self):
+        ok, reason, personal = agent_lease_worthiness(
+            email='rui@shizuha.com', teams=('review',),
+            workload_by_team={}, workload_by_email={},
+            unread_by_email={'rui@shizuha.com': 1}, alerts_by_email={},
+            actionable_buckets=('ready',),
+        )
+        self.assertEqual((ok, reason, personal), (True, 'unread_dm', True))
+
+    def test_nonproductive_drop_still_outranks_dm_keep(self):
+        # The idle-waste yield leg keeps its documented position: a running
+        # idle holder with only a DM signal (no ready work) yields.
+        ok, reason, personal = agent_lease_worthiness(
+            email='scout@shizuha.com', teams=('qa',),
+            workload_by_team={}, workload_by_email={},
+            unread_by_email={'scout@shizuha.com': 1}, alerts_by_email={},
+            actionable_buckets=('ready',),
+            heartbeat_outcome='queue_empty',
+            agent_status='running',
+            lease_idle_waste=True,
+        )
+        self.assertEqual((ok, reason, personal), (False, 'nonproductive_heartbeat', False))

@@ -1115,10 +1115,19 @@ def agent_lease_worthiness(
             'ready', 'open', 'todo', 'needs_triage',
         }
     )
-    if agent_has_unread_dm(email, unread_by_email):
-        return True, 'unread_dm', True
-    if agent_has_assigned_alert(email, alerts_by_email):
-        return True, 'assigned_alert', True
+    # PLAT-14495: when BOTH signals are true (undelivered DMs AND assigned
+    # work), the weaker band must not preempt the stronger. The reconcile
+    # pass ranks the `assigned` grant set solely on the 'assigned_tasks'
+    # reason string, so first-match made dual-signal seats read as
+    # `unread_dm` (hiro: 9 assigned tasks incl. urgent in_progress misranked
+    # into the weaker band) and starved honest demand without mutation.
+    # Report the stronger band; DM-only and alert-only seats are unchanged.
+    # The idle-waste drop leg below is hoisted ABOVE this band: its own
+    # doctrine is "Yield before KEEP so Scout-class queue-blind parks ...
+    # cannot pin a TP4" — a KEEP signal (personal or not) must not outrank
+    # the running-idle yield (the CI-verdict fixture
+    # test_nonproductive_drop_still_outranks_dm_keep pins exactly this and
+    # caught the first placement, which let a pending DM defeat the yield).
     from .on_demand import NON_PRODUCTIVE_HEARTBEAT_OUTCOMES, _heartbeat_is_non_productive
     from .activity_phase import LEASE_IDLE_WASTE_MIN_MS, normalize_activity_phase
     outcome = str(heartbeat_outcome or '').strip().lower()
@@ -1139,8 +1148,16 @@ def agent_lease_worthiness(
     # Scout-class queue-blind parks and kei-class awaiting_deploy-as-open
     # snapshots cannot pin a TP4. Review-lane KEEP below still covers a
     # queue_empty review seat that is *not* idle-waste / nonproductive.
+    # PLAT-14495: hoisted above the personal-signal KEEP band so a pending
+    # DM/alert cannot outrank the yield either.
     if status == 'running' and (bool(lease_idle_waste) or idle_long):
         return False, 'nonproductive_heartbeat', False
+    if agent_has_unread_dm(email, unread_by_email):
+        if agent_has_assigned_work(email, workload_by_email, wake_buckets):
+            return True, 'assigned_tasks', True
+        return True, 'unread_dm', True
+    if agent_has_assigned_alert(email, alerts_by_email):
+        return True, 'assigned_alert', True
     review_keep = (
         _is_review_lane(teams)
         and _bucket_count(workload_by_email.get(email), ('in_review', 'review')) > 0
