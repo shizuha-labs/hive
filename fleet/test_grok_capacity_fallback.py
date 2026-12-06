@@ -151,6 +151,18 @@ class GrokCapacityFallbackTests(TestCase):
             self.assertIn(f'shizuha_agent_capacity_unavailable{{{labels}}} 1', text)
         self.assertNotIn('agent="stopped-grok"', text)
 
+    def test_missing_deployment_is_registry_drift_not_capacity(self):
+        agent = self._grok_agent('raunak-build')
+        from fleet.grok_provider_metrics import to_prometheus
+        text = to_prometheus(deployment_names=set())
+        labels = 'agent="raunak-build",backend="grok_build"'
+        self.assertEqual(agent.deployment_name, 'agent-raunak-build')
+        self.assertIn(f'shizuha_agent_registry_drift{{{labels}}} 1', text)
+        self.assertIn(f'shizuha_agent_capacity_unavailable{{{labels}}} 0', text)
+        present = to_prometheus(deployment_names={agent.deployment_name})
+        self.assertIn(f'shizuha_agent_registry_drift{{{labels}}} 0', present)
+        self.assertNotIn(f'shizuha_agent_registry_drift{{{labels}}} 1', present)
+
     def test_followup_migration_reasserts_fallback_for_running_and_hibernated_agents(self):
         agents = [
             self._grok_agent('goro', status=FleetAgent.Status.HIBERNATED),
