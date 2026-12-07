@@ -48,6 +48,15 @@ spec:
             - {name: REDIS_URL, value: "redis://hive-staging-redis.staging.svc.cluster.local:6379/5"}
             - {name: CACHE_REDIS_URL, value: "redis://hive-staging-redis.staging.svc.cluster.local:6379/6"}
             - {name: AGENT_HEARTBEAT_REDIS_URL, value: "redis://hive-staging-redis.staging.svc.cluster.local:6379/1"}
+            # HIVE-2947 staging e2e window (parent HIVE-2622): arms the
+            # org-provider-lease surface in the STAGING RING ONLY so the BYO
+            # end-to-end proof (org key serving inference through
+            # v1/org-provider-lease with no Shizuha-side credential, or the
+            # typed OrgLeaseUnavailable) can run. Production hive-backend-live
+            # must NOT carry this env: the hold is the DEFAULT there until the
+            # proof lands and the parent flips deliverable 3. Close the window
+            # (remove this env) once the proof is recorded on HIVE-2947.
+            - {name: HIVE_LEASE_WIRING_ARMED, value: "1"}
             - {name: JWT_SECRET_KEY, value: staging-only-jwt}
             - {name: SHIZUHA_JWT_SIGNING_KEY, value: staging-only-jwt}
             - {name: HIVE_TOKEN_COORDINATOR_KEK, value: staging-only-kek}
