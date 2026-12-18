@@ -1,0 +1,83 @@
+# PLAT-14264: Hive runtime-hours metering beat.
+#
+# Actuates the R2 Hive leg's canonical meters hourly: emit seeds
+# io.shizuha.usage.measured.v1 runtime-hours occurrences (transactional
+# checkpoint + outbox), then the at-least-once drain delivers PENDING rows
+# to the Metering Core's neutral ingest (byte-identical redelivery replays
+# as the SAME fact — never a second fact, never a conflict; 409 is
+# terminal and alerts). Staggered at :31 to stay off the :17 reconcilers.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: hive-runtime-hours-metering-beat
+  namespace: shizuha-hive
+  labels:
+    app: hive
+    app.kubernetes.io/name: hive
+    app.kubernetes.io/component: runtime-hours-metering
+    shizuha.io/task: PLAT-14264
+spec:
+  schedule: "31 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            app: hive
+            app.kubernetes.io/name: hive
+            app.kubernetes.io/component: runtime-hours-metering
+        spec:
+          restartPolicy: Never
+          serviceAccountName: hive-controller
+          affinity:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: shizuha.io/platform
+                        operator: In
+                        values: ["true"]
+                      - key: kubernetes.io/hostname
+                        operator: NotIn
+                        values: ["s1"]
+          tolerations:
+            - key: node.shizuha/workstation
+              operator: Equal
+              value: "true"
+              effect: NoSchedule
+          containers:
+            - name: metering-beat
+              image: localhost:30500/shizuha-hive:latest
+              imagePullPolicy: Always
+              command: ["sh", "-c", "python manage.py emit_runtime_hours_meters && python manage.py deliver_runtime_usage_outbox"]
+              env:
+                - name: DB_NAME
+                  value: shizuha_hive
+                - name: DB_USER
+                  value: postgres
+                - name: DB_PASSWORD
+                  valueFrom: {secretKeyRef: {name: shizuha-infra-postgresql, key: postgres-password}}
+                - name: DB_HOST
+                  value: shizuha-infra-postgresql.shizuha.svc.cluster.local
+                - name: DB_PORT
+                  value: "5432"
+                - name: JWT_SECRET_KEY
+                  valueFrom: {secretKeyRef: {name: hive-secrets, key: jwt-secret}}
+                - name: METERING_CORE_EVENTS_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: cortex-secrets
+                      key: metering-core-url
+                      optional: true
+                - name: METERING_CORE_SERVICE_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: cortex-secrets
+                      key: metering-core-service-token
+                      optional: true
